@@ -1,886 +1,1402 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
 import asyncio
-import os
-import sys
-import json
+import hashlib
 import io
+import json
+import os
+import re
+import shlex
 import shutil
+import sys
+import time
 import zipfile
-import urllib.request
+import zlib
 from datetime import datetime
 from pathlib import Path
 
-from colorama import init, Fore, Style
-from telegram import Bot, ChatPermissions
+import httpx
+from PIL import Image, ImageChops, ImageDraw
+from rich.color import Color
+from rich.style import Style
+from rich.text import Text
+from textual import on, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import ModalScreen
+from textual.widgets import Checkbox, Footer, Input, ListItem, ListView, Static
 
-init(autoreset=True)
+try:
+    from textual.app import SystemCommand
+except ImportError:
+    SystemCommand = None
 
-VERSION = "2.0"
+VERSION = "0.3 beta"
 GITHUB_REPO = "xl15kot/PyBotGram"
 SESSION_FILE = "pybotgram_session.json"
-HISTORY_DIR = "pybotgram_history"
+HISTORY_DIR = Path("pybotgram_history")
+CACHE_DIR = Path("pybotgram_cache")
 BLACKLIST_FILE = "pybotgram_blacklist.json"
+MAX_MSGS = 200
 
-Path(HISTORY_DIR).mkdir(exist_ok=True)
+HISTORY_DIR.mkdir(exist_ok=True)
+CACHE_DIR.mkdir(exist_ok=True)
 
-EMOJI_MAP = {
-    "user":       ("\U0001F464", ">"),
-    "photo":      ("\U0001F4F7", "[Photo]"),
-    "sticker":    ("\U0001F3AD", "[Sticker]"),
-    "doc":        ("\U0001F4C4", "[Doc]"),
-    "video":      ("\U0001F3AC", "[Video]"),
-    "audio":      ("\U0001F3B5", "[Audio]"),
-    "voice":      ("\U0001F3A4", "[Voice]"),
-    "gif":        ("\U0001F39E", "[GIF]"),
-    "video_note": ("\U0001F3A5", "[VideoNote]"),
-    "media":      ("\U0001F4E6", "[Media]"),
-    "check":      ("\u2713", "[v]"),
-    "cross":     ("\u2717", "[x]"),
-    "bullet":     ("\u25CF", "#"),
-    "dot":        ("\u25C9", "*"),
-    "reply":      ("\u21A9", "[RE]"),
-    "arrow_r":    ("\u2192", ">"),
-    "arrow_l":    ("\u2190", "<"),
-    "bl_mark":    ("\U0001F534", "[BL]"),
-    "pin":        ("\U0001F4CC", "[Pin]"),
-    "download":   ("\U0001F4E5", "[DL]"),
-    "update":     ("\U0001F504", "[Upd]"),
+DIM = "#7f91a4"
+ACCENT = "#5eb5f7"
+PALETTE = ["#e17076", "#faa774", "#a695e7", "#7bc862", "#6ec9cb", "#65aadd", "#ee7aae"]
+
+ICONS = {
+    "photo": ("\U0001F4F7", "[Photo]"), "sticker": ("\U0001F3AD", "[Sticker]"),
+    "document": ("\U0001F4C4", "[Doc]"), "video": ("\U0001F3AC", "[Video]"),
+    "audio": ("\U0001F3B5", "[Audio]"), "voice": ("\U0001F3A4", "[Voice]"),
+    "animation": ("\U0001F39E", "[GIF]"), "video_note": ("\U0001F3A5", "[Note]"),
+    "media": ("\U0001F4E6", "[Media]"), "reply": ("\u21A9", "<-"),
 }
 
-def detect_emoji_support():
-    try:
-        lang = os.environ.get("LANG", "")
-        term = os.environ.get("TERM", "")
-        if "UTF-8" in lang.upper() or "UTF8" in lang.upper():
-            return True
-        if term in ("xterm-256color", "xterm-kitty", "alacritty", "wezterm", "foot", "st-256color"):
-            return True
-    except:
-        pass
-    return False
+KINDS = {
+    "photo": "sendPhoto", "document": "sendDocument", "video": "sendVideo",
+    "audio": "sendAudio", "voice": "sendVoice", "sticker": "sendSticker",
+    "animation": "sendAnimation",
+}
 
-class PyBotGram:
+ALL_PERMS = {k: True for k in (
+    "can_send_messages", "can_send_audios", "can_send_documents", "can_send_photos",
+    "can_send_videos", "can_send_video_notes", "can_send_voice_notes", "can_send_polls",
+    "can_send_other_messages", "can_add_web_page_previews")}
+
+ALIASES = {
+    "h": "help", "b": "back", "q": "quit", "exit": "quit", "wq": "quit", "i": "info",
+    "f": "find", "msg": "mes", "bl": "blocklist", "s": "sticker", "p": "photo",
+    "d": "document", "v": "video", "a": "audio",
+}
+
+HELP = [
+    ("click message", "Select it to reply (Esc cancels)"),
+    ("/r text", "Reply to last incoming message"),
+    ("/fwd @user", "Forward last / selected message"),
+    ("/del", "Delete selected / last sent message"),
+    ("/mes @user text", "Send to username / ID"),
+    ("/send path [cap]", "Auto-detect type and send"),
+    ("/p /d /v /a path [cap]", "Photo / document / video / audio"),
+    ("/voice path", "Voice message"),
+    ("/s path|file_id", "Sticker"),
+    ("/info", "Chat info"),
+    ("/find text", "Search history"),
+    ("/clear  /clearall", "Clear this chat / everything"),
+    ("/block [@user]", "Blacklist (no arg = current private chat)"),
+    ("/unblock @user", "Remove from blacklist"),
+    ("/blocklist", "Show blacklist"),
+    ("/ban /unban @user", "Group moderation"),
+    ("/kick /mute /unmute", "Group moderation"),
+    ("/me", "Bot info"),
+    ("/update", "Update from GitHub"),
+    ("/emoji", "Toggle emoji icons"),
+    ("/logout", "Forget token and quit"),
+    ("//text", "Send a message starting with /"),
+    ("/q", "Quit"),
+]
+HELP_KEYS = [
+    ("Ctrl+P", "Command palette"), ("Alt+\u2191/\u2193", "Previous / next chat"),
+    ("Ctrl+B", "Toggle sidebar"), ("Esc", "Cancel reply / close chat"),
+    ("PgUp/PgDn", "Scroll messages"), ("Ctrl+Q", "Quit"),
+]
+
+def detect_emoji_support() -> bool:
+    lang = (os.environ.get("LANG", "") + os.environ.get("LC_ALL", "")).upper()
+    return "UTF-8" in lang or "UTF8" in lang or os.name == "nt" or bool(os.environ.get("WT_SESSION"))
+
+
+def vt(s: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", s))
+
+
+def pal(k) -> str:
+    n = k if isinstance(k, int) else zlib.crc32(str(k).encode())
+    return PALETTE[abs(n) % len(PALETTE)]
+
+
+def chat_name(c: dict) -> str:
+    if c.get("title"):
+        return c["title"]
+    n = " ".join(x for x in (c.get("first_name"), c.get("last_name")) if x)
+    if n:
+        return n
+    return f"@{c['username']}" if c.get("username") else f"User_{c.get('id', '?')}"
+
+
+def day_label(ts: int) -> str:
+    d = datetime.fromtimestamp(ts).date()
+    delta = (datetime.now().date() - d).days
+    if delta == 0:
+        return "Today"
+    if delta == 1:
+        return "Yesterday"
+    return d.strftime("%d %b %Y")
+
+
+def img_text(data: bytes, cols: int, rows: int, circle: bool = False) -> Text:
+    im = Image.open(io.BytesIO(data))
+    im.load()
+    im = im.convert("RGBA")
+    if circle:
+        w, h = im.size
+        s = min(w, h)
+        im = im.crop(((w - s) // 2, (h - s) // 2, (w - s) // 2 + s, (h - s) // 2 + s))
+        im = im.resize((cols, rows * 2), Image.LANCZOS)
+        big = Image.new("L", (cols * 8, rows * 16), 0)
+        ImageDraw.Draw(big).ellipse((0, 0, cols * 8 - 1, rows * 16 - 1), fill=255)
+        mask = big.resize((cols, rows * 2), Image.LANCZOS)
+        im.putalpha(ImageChops.multiply(im.getchannel("A"), mask))
+    else:
+        w, h = im.size
+        k = min(cols / w, rows * 2 / h)
+        nw, nh = max(1, round(w * k)), max(2, round(h * k))
+        nh += nh % 2
+        im = im.resize((nw, nh), Image.LANCZOS)
+    px = im.load()
+    W, H = im.size
+    out = Text(no_wrap=True, overflow="crop")
+    for y in range(0, H, 2):
+        if y:
+            out.append("\n")
+        for x in range(W):
+            r1, g1, b1, a1 = px[x, y]
+            r2, g2, b2, a2 = px[x, y + 1] if y + 1 < H else (0, 0, 0, 0)
+            top, bot = a1 >= 100, a2 >= 100
+            if top and bot:
+                out.append("\u2580", Style(color=Color.from_rgb(r1, g1, b1), bgcolor=Color.from_rgb(r2, g2, b2)))
+            elif top:
+                out.append("\u2580", Style(color=Color.from_rgb(r1, g1, b1)))
+            elif bot:
+                out.append("\u2584", Style(color=Color.from_rgb(r2, g2, b2)))
+            else:
+                out.append(" ")
+    return out
+
+
+def initials(name: str, cols: int, rows: int, key) -> Text:
+    ch = (name.strip().lstrip("@")[:1] or "?").upper()
+    lines = [(ch.center(cols) if r == rows // 2 else " " * cols) for r in range(rows)]
+    return Text("\n".join(lines), style=Style(color="white", bgcolor=pal(key), bold=True), no_wrap=True)
+
+class ApiError(Exception):
+    pass
+
+class Api:
+    def __init__(self, token: str):
+        self.token = token
+        self.base = f"https://api.telegram.org/bot{token}/"
+        self.http = httpx.AsyncClient(timeout=httpx.Timeout(40, connect=10), follow_redirects=True)
+
+    @staticmethod
+    def _unwrap(r: httpx.Response):
+        try:
+            d = r.json()
+        except Exception:
+            raise ApiError(f"HTTP {r.status_code}")
+        if not d.get("ok"):
+            raise ApiError(d.get("description") or "API error")
+        return d["result"]
+
+    async def __call__(self, method: str, **p):
+        p = {k: v for k, v in p.items() if v is not None}
+        return self._unwrap(await self.http.post(self.base + method, json=p))
+
+    async def upload(self, method: str, data: dict, files: dict):
+        return self._unwrap(await self.http.post(self.base + method, data=data, files=files, timeout=300))
+
+    async def download(self, file_id: str) -> bytes:
+        f = await self("getFile", file_id=file_id)
+        r = await self.http.get(f"https://api.telegram.org/file/bot{self.token}/{f['file_path']}")
+        r.raise_for_status()
+        return r.content
+
+    async def close(self):
+        await self.http.aclose()
+
+class AvatarW(Static):
+    def __init__(self, aid, name, cols, rows, **kw):
+        super().__init__(**kw)
+        self.aid, self.nm, self.cols, self.rows = aid, name, cols, rows
+        self.styles.width, self.styles.height = cols, rows
+
+    def on_mount(self):
+        self.refresh_av()
+
+    def set(self, aid, name):
+        self.aid, self.nm = aid, name
+        self.refresh_av()
+
+    def refresh_av(self):
+        self.update(self.app.avatar(self.aid, self.nm, self.cols, self.rows))
+
+
+class Bubble(Vertical):
+    def __init__(self, entry: dict, show_name: bool):
+        out = entry.get("type") == "out"
+        super().__init__(classes="bubble " + ("out" if out else "in"))
+        self.e, self.show_name, self.out, self.img = entry, show_name, out, None
+
+    def compose(self) -> ComposeResult:
+        e = self.e
+        if self.show_name:
+            yield Static(Text(e["from"], style=f"bold {pal(e.get('user_id', 0))}", no_wrap=True), classes="bpart")
+        if e.get("reply"):
+            yield Static(Text("\u2503 " + e["reply"], style=f"italic {DIM}", no_wrap=True, overflow="ellipsis"),
+                         classes="bpart bquote")
+        if e.get("img_id") or e.get("local"):
+            self.img = Static(Text("loading image\u2026", style=DIM), classes="bpart")
+            yield self.img
+        body = Text(e.get("text", ""))
+        meta = e.get("time", "")[:5] + (" edited" if e.get("edited") else "") + (" \u2713" if self.out else "")
+        body.append(("  " if body.plain else "") + meta, style=DIM)
+        yield Static(body, classes="bpart")
+
+    def on_mount(self):
+        if self.img is not None:
+            self.run_worker(self.load_img(), exclusive=False)
+
+    async def load_img(self):
+        try:
+            data = await self.app.image_bytes(self.e)
+            small = self.e.get("media_type") == "sticker"
+            t = await asyncio.to_thread(img_text, data, 20 if small else 34, 10 if small else 16) if data else None
+            box = self.app.query_one("#msgs")
+            at_bottom = box.scroll_y >= box.max_scroll_y - 2
+            if t is None:
+                await self.img.remove()
+                return
+            self.img.update(t)
+            if at_bottom:
+                box.call_after_refresh(box.scroll_end, animate=False)
+        except Exception:
+            pass
+
+    def on_click(self):
+        self.app.set_reply(self.e)
+
+
+class ChatItem(ListItem):
+    def __init__(self, cid: int):
+        super().__init__()
+        self.cid = cid
+
+    def compose(self) -> ComposeResult:
+        a = self.app
+        i = a.chats[self.cid]
+        name = i.get("name", "?")
+        shown = ("\u26D4 " if i.get("user_id") in a.blacklist else "") + name
+        n = i.get("unread", 0)
+        yield Horizontal(
+            AvatarW(self.cid, name, 6, 3),
+            Vertical(
+                Static(Text(shown, style="bold", no_wrap=True, overflow="ellipsis"), classes="ci-name"),
+                Static(Text(i.get("last", ""), style=DIM, no_wrap=True, overflow="ellipsis"), classes="ci-last"),
+                classes="ci-info"),
+            Vertical(
+                Static(Text(i.get("time", ""), style=DIM), classes="ci-time"),
+                Static(Text(f" {n} ", style="bold white on #5288c1") if n else Text(""), classes="ci-badge"),
+                classes="ci-meta"),
+            classes="ci")
+
+class TextModal(ModalScreen):
+    BINDINGS = [Binding("escape", "close", show=False), Binding("enter", "close", show=False),
+                Binding("q", "close", show=False)]
+
+    def __init__(self, title: str, body: Text):
+        super().__init__()
+        self.t, self.b = title, body
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="mbox"):
+            yield Static(Text(self.t, style=f"bold {ACCENT}"), id="mtitle")
+            with VerticalScroll(id="mscroll"):
+                yield Static(self.b)
+            yield Static(Text("Esc to close", style=DIM))
+
+    def action_close(self):
+        self.dismiss()
+
+
+class Confirm(ModalScreen[bool]):
+    BINDINGS = [Binding("y", "yes", show=False), Binding("enter", "yes", show=False),
+                Binding("n", "no", show=False), Binding("escape", "no", show=False)]
+
+    def __init__(self, q: str):
+        super().__init__()
+        self.q = q
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="mbox"):
+            yield Static(Text(self.q, style="bold"))
+            yield Static(Text("y / Enter - yes     n / Esc - no", style=DIM))
+
+    def action_yes(self):
+        self.dismiss(True)
+
+    def action_no(self):
+        self.dismiss(False)
+
+
+LOGO = (
+    "\u2554\u2550\u2557\u252c \u252c\u2554\u2557 \u250c\u2500\u2510\u250c\u252c\u2510\u2554\u2550\u2557\u252c\u2500\u2510\u250c\u2500\u2510\u250c\u252c\u2510\n"
+    "\u2560\u2550\u255d\u2514\u252c\u2518\u2560\u2569\u2557\u2502 \u2502 \u2502 \u2551 \u2566\u251c\u252c\u2518\u251c\u2500\u2524\u2502\u2502\u2502\n"
+    "\u2569   \u2534 \u255a\u2550\u255d\u2514\u2500\u2518 \u2534 \u255a\u2550\u255d\u2534\u2514\u2500\u2534 \u2534\u2534 \u2534"
+)
+
+
+class LoginScreen(ModalScreen):
+    def __init__(self, error: str = ""):
+        super().__init__()
+        self.error = error
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="login"):
+            yield Static(Text(LOGO, style=f"bold {ACCENT}"), id="logo")
+            yield Static(Text(f"Telegram Bot Client  v{VERSION}", style=DIM), id="tag")
+            yield Input(placeholder="Bot token  123456:ABC-DEF\u2026", password=True, id="tok")
+            yield Checkbox("Remember me", id="rem")
+            yield Static(Text(self.error, style="#e17076"), id="lerr")
+            yield Static(Text("Enter - sign in    Ctrl+Q - quit", style=DIM))
+
+    @on(Input.Submitted, "#tok")
+    def submit(self, ev: Input.Submitted):
+        tok = ev.value.strip()
+        if tok:
+            self.query_one("#lerr", Static).update(Text("Connecting\u2026", style=DIM))
+            self.run_worker(self.check(tok), exclusive=True)
+
+    async def check(self, tok: str):
+        api = Api(tok)
+        try:
+            me = await api("getMe")
+        except Exception as ex:
+            await api.close()
+            self.query_one("#lerr", Static).update(Text(str(ex).replace(tok, "***"), style="#e17076"))
+            return
+        self.dismiss((api, me, self.query_one("#rem", Checkbox).value))
+
+class PyBotGram(App):
+    TITLE = "PyBotGram"
+    ENABLE_COMMAND_PALETTE = True
+    BINDINGS = [
+        Binding("escape", "esc", "Back"),
+        Binding("alt+up", "step(-1)", "Prev chat"),
+        Binding("alt+down", "step(1)", "Next chat"),
+        Binding("ctrl+b", "sidebar", "Sidebar"),
+        Binding("pageup", "scroll(-1)", show=False),
+        Binding("pagedown", "scroll(1)", show=False),
+        Binding("ctrl+q", "quit", "Quit"),
+    ]
+    CSS = f"""
+    Screen {{ background: #0e1621; color: #f5f5f5; }}
+    #body {{ height: 1fr; }}
+    #side {{ width: 38; background: #17212b; border-right: solid #0a1018; }}
+    #me {{ height: 4; padding: 1 1 0 1; border-bottom: solid #0e1621; }}
+    #meinfo {{ padding-left: 1; width: 1fr; }}
+    #metitle {{ text-style: bold; color: {ACCENT}; }}
+    #mesub {{ color: {DIM}; }}
+    #chats {{ background: #17212b; height: 1fr; }}
+    #nochats {{ color: {DIM}; padding: 2; display: none; }}
+    ChatItem {{ background: #17212b; height: 3; padding: 0 1; }}
+    ChatItem.-highlight, ChatItem.--highlight {{ background: #2b5278; }}
+    ListView:focus > ChatItem.-highlight {{ background: #2b5278; }}
+    ListView > ChatItem.-hovered {{ background: #202b36; }}
+    .ci {{ height: 3; }}
+    .ci-info {{ width: 1fr; height: 3; padding-left: 1; }}
+    .ci-name, .ci-last {{ width: 100%; height: 1; }}
+    .ci-meta {{ width: auto; height: 3; align-horizontal: right; }}
+    .ci-time, .ci-badge {{ width: auto; height: 1; }}
+    #main {{ width: 1fr; background: #0e1621; }}
+    #empty {{ height: 1fr; content-align: center middle; text-align: center; color: {DIM}; }}
+    #chatview {{ height: 1fr; display: none; }}
+    #head {{ height: 3; background: #17212b; padding: 0 1; }}
+    #headinfo {{ padding-left: 1; width: 1fr; }}
+    #htitle {{ text-style: bold; }}
+    #hsub {{ color: {DIM}; }}
+    #msgs {{ height: 1fr; padding: 0 1; scrollbar-size-vertical: 1;
+             scrollbar-color: #2b3a4a; scrollbar-background: #0e1621; }}
+    .dsep {{ width: 100%; height: 1; text-align: center; color: {DIM}; margin: 1 0 0 0; }}
+    .row {{ height: auto; width: 100%; }}
+    .row.out {{ align-horizontal: right; }}
+    .row.in {{ align-vertical: bottom; }}
+    .mav {{ margin-right: 1; margin-bottom: 1; }}
+    .bubble {{ width: auto; height: auto; max-width: 75%; padding: 0 1; }}
+    .bubble.in {{ background: #182533; border: tall #182533; }}
+    .bubble.out {{ background: #2b5278; border: tall #2b5278; }}
+    .bubble.sel {{ border: tall {ACCENT}; }}
+    .bpart {{ width: auto; height: auto; background: transparent; }}
+    #replybar {{ display: none; height: 1; background: #17212b; color: {ACCENT}; padding: 0 2; }}
+    #input {{ height: 3; border: none; border-left: thick #5288c1; background: #17212b; padding: 1 2; }}
+    #input:focus {{ border: none; border-left: thick {ACCENT}; background: #1c2936; }}
+    Footer {{ background: #17212b; }}
+    TextModal, Confirm, LoginScreen {{ align: center middle; background: #000000 70%; }}
+    #mbox {{ width: 80%; max-width: 86; height: auto; max-height: 85%; background: #17212b;
+             border: round #5288c1; padding: 1 2; }}
+    #mscroll {{ height: auto; max-height: 30; }}
+    #mtitle {{ margin-bottom: 1; }}
+    #login {{ width: 60; height: auto; padding: 1 3; background: #17212b; border: round #5288c1; }}
+    #logo, #tag {{ width: 100%; text-align: center; }}
+    #logo {{ margin-top: 1; }}
+    #tag {{ margin-bottom: 1; }}
+    #lerr {{ height: auto; margin: 1 0; }}
+    """
+
     def __init__(self):
-        self.bot = None
+        super().__init__()
+        self.api: Api | None = None
+        self.me: dict = {}
         self.token = None
         self.remember = False
-        self.current_chat = None
-        self.messages = {}
-        self.chats = {}
-        self.me = None
-        self.running = True
-        self.update_offset = 0
-        self.blacklist = set()
-        self.last_outgoing = {}
         self.use_emoji = detect_emoji_support()
-        self.update_available = False
-        self.update_version = ""
-
-        self.load_sessions()
+        self.cur: int | None = None
+        self.chats: dict[int, dict] = {}
+        self.messages: dict[int, list] = {}
+        self.blacklist: set[int] = set()
+        self.order: list[int] = []
+        self.reply_to: dict | None = None
+        self.online = True
+        self.restart = False
+        self.update_ver = ""
+        self.av_bytes: dict[int, bytes] = {}
+        self.av_state: dict[int, str] = {}
+        self.av_tx: dict[tuple, Text] = {}
+        self.sem = asyncio.Semaphore(4)
+        self.dirty_list = True
+        self.dirty_save: set[int] = set()
+        self._sig = None
+        self._shown: set[int] = set()
+        self._selb: Bubble | None = None
+        self._chat_lock = asyncio.Lock()
+        self._list_lock = asyncio.Lock()
+        self._warned = False
+        self.load_session()
         self.load_blacklist()
-        self.load_chat_history()
+        self.load_history()
 
-    def emoji(self, name):
-        pair = EMOJI_MAP.get(name)
-        return pair[0] if pair and self.use_emoji else (pair[1] if pair else "")
-
-    def clear_screen(self):
-        os.system("cls" if os.name == "nt" else "clear")
-
-    def load_sessions(self):
-        if os.path.exists(SESSION_FILE):
-            try:
-                with open(SESSION_FILE, 'r') as f:
-                    data = json.load(f)
-                    self.token = data.get('token')
-                    self.remember = data.get('remember', False)
-                    self.use_emoji = data.get('use_emoji', self.use_emoji)
-            except:
-                pass
+    def load_session(self):
+        try:
+            d = json.loads(Path(SESSION_FILE).read_text())
+            self.token, self.remember = d.get("token"), d.get("remember", False)
+            self.use_emoji = d.get("use_emoji", self.use_emoji)
+        except Exception:
+            pass
 
     def save_session(self):
-        data = {'token': self.token, 'remember': self.remember, 'use_emoji': self.use_emoji}
+        p = Path(SESSION_FILE)
         if self.remember and self.token:
-            with open(SESSION_FILE, 'w') as f:
-                json.dump(data, f)
-        elif os.path.exists(SESSION_FILE):
-            os.remove(SESSION_FILE)
+            p.write_text(json.dumps({"token": self.token, "remember": True, "use_emoji": self.use_emoji}))
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+        elif p.exists():
+            p.unlink()
 
     def load_blacklist(self):
-        if os.path.exists(BLACKLIST_FILE):
-            try:
-                with open(BLACKLIST_FILE, 'r') as f:
-                    self.blacklist = set(json.load(f).get('blocked', []))
-            except:
-                pass
+        try:
+            self.blacklist = set(json.loads(Path(BLACKLIST_FILE).read_text()).get("blocked", []))
+        except Exception:
+            pass
 
     def save_blacklist(self):
-        with open(BLACKLIST_FILE, 'w') as f:
-            json.dump({'blocked': list(self.blacklist)}, f, indent=2)
+        Path(BLACKLIST_FILE).write_text(json.dumps({"blocked": sorted(self.blacklist)}, indent=2))
 
-    def load_chat_history(self):
-        for file in Path(HISTORY_DIR).glob("chat_*.json"):
+    def load_history(self):
+        for f in HISTORY_DIR.glob("chat_*.json"):
             try:
-                with open(file, 'r') as f:
-                    cid = int(file.stem.split('_')[1])
-                    data = json.load(f)
-                    self.messages[cid] = data.get('messages', [])
-                    if 'chat_info' in data:
-                        self.chats[cid] = data['chat_info']
-            except:
+                cid = int(f.stem.split("_", 1)[1])
+                d = json.loads(f.read_text())
+                self.messages[cid] = d.get("messages", [])
+                info = d.get("chat_info") or {}
+                info["unread"] = 0
+                self.chats[cid] = info
+                if not info.get("name"):
+                    info["name"] = f"User_{cid}"
+            except Exception:
                 pass
 
-    def save_chat_history(self, cid):
-        if cid in self.messages:
-            try:
-                with open(Path(HISTORY_DIR) / f"chat_{cid}.json", 'w') as f:
-                    json.dump({'chat_id': cid, 'chat_info': self.chats.get(cid, {}),
-                               'messages': self.messages[cid][-200:]}, f, indent=2)
-            except:
-                pass
-
-    def truncate(self, s, n=30):
-        return (s[:n] + "..") if s and len(s) > n else (s or "")
-
-    async def check_update(self):
-        url = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
-        req = urllib.request.Request(url, headers={"User-Agent": "PyBotGram"})
+    def save_chat(self, cid: int):
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read())
-                tag = data.get("tag_name", "").lstrip("v")
-                if tag and tag > VERSION:
-                    self.update_available = True
-                    self.update_version = tag
-                    return tag, data.get("zipball_url", "")
-        except:
+            (HISTORY_DIR / f"chat_{cid}.json").write_text(json.dumps(
+                {"chat_id": cid, "chat_info": self.chats.get(cid, {}),
+                 "messages": self.messages.get(cid, [])[-MAX_MSGS:]}, ensure_ascii=False))
+        except Exception:
             pass
-        return None, None
 
-    async def perform_update(self):
-        _, zip_url = await self.check_update()
-        if not zip_url:
-            print(f"\n{Fore.YELLOW}[!] No update available{Style.RESET_ALL}")
-            await asyncio.sleep(1.5)
-            return
-        print(f"\n{Fore.CYAN}{self.emoji('download')} Downloading v{self.update_version}...{Style.RESET_ALL}")
-        req = urllib.request.Request(zip_url, headers={"User-Agent": "PyBotGram"})
+    def flush(self):
+        for cid in list(self.dirty_save):
+            self.save_chat(cid)
+        self.dirty_save.clear()
+
+    def ico(self, name: str) -> str:
+        return ICONS[name][0 if self.use_emoji else 1]
+
+    def toast(self, msg: str, bad: bool = False):
+        self.notify(msg, severity="error" if bad else "information", timeout=4)
+
+    def err(self, ex: Exception):
+        msg = str(ex) or ex.__class__.__name__
+        if self.api:
+            msg = msg.replace(self.api.token, "***")
+        self.toast(msg, True)
+
+    def need_chat(self) -> int | None:
+        if self.cur is None:
+            self.toast("Open a chat first", True)
+        return self.cur
+
+    def avatar(self, aid, name, cols, rows) -> Text:
+        data = self.av_bytes.get(aid)
+        if data:
+            key = (aid, cols, rows)
+            t = self.av_tx.get(key)
+            if t is None:
+                try:
+                    t = img_text(data, cols, rows, circle=True)
+                except Exception:
+                    t = None
+                if t is not None:
+                    self.av_tx[key] = t
+            if t is not None:
+                return t
+        elif aid not in self.av_state and self.api:
+            self.av_state[aid] = "loading"
+            self.run_worker(self.load_avatar(aid), exclusive=False)
+        return initials(name, cols, rows, aid)
+
+    async def load_avatar(self, aid: int):
+        path = CACHE_DIR / f"av_{aid}.jpg"
+        data = None
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                z = zipfile.ZipFile(io.BytesIO(resp.read()))
-                updated = False
-                for name in z.namelist():
-                    fname = Path(name).name
-                    if fname in ("main.py", "README.md"):
-                        parts = Path(name).parts
-                        extract_path = Path(fname)
-                        if extract_path.exists():
-                            shutil.copy2(extract_path, f"{extract_path}.bak")
-                        with z.open(name) as src, open(extract_path, 'wb') as dst:
-                            dst.write(src.read())
-                        if fname == "main.py":
-                            updated = True
-                if updated:
-                    print(f"\n{Fore.GREEN}{self.emoji('check')} Updated to v{self.update_version}! Restarting...{Style.RESET_ALL}")
-                    await asyncio.sleep(1)
-                    self.running = False
-                    os.execl(sys.executable, sys.executable, "main.py")
-                else:
-                    print(f"\n{Fore.RED}{self.emoji('cross')} main.py not found in release{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} Update failed: {e}{Style.RESET_ALL}")
-        await asyncio.sleep(2)
-
-    def extract_media_info(self, msg):
-        if msg.photo:
-            return f"{self.emoji('photo')}", msg.photo[-1].file_id, msg.caption or "", "photo"
-        if msg.sticker:
-            return f"{self.emoji('sticker')} {msg.sticker.emoji or ''}", msg.sticker.file_id, "", "sticker"
-        if msg.document:
-            n = msg.document.file_name or "file"
-            return f"{self.emoji('doc')} {n}", msg.document.file_id, msg.caption or "", "document"
-        if msg.video:
-            n = msg.video.file_name or "video"
-            return f"{self.emoji('video')} {n}", msg.video.file_id, msg.caption or "", "video"
-        if msg.audio:
-            n = msg.audio.file_name or msg.audio.title or "audio"
-            return f"{self.emoji('audio')} {n}", msg.audio.file_id, msg.caption or "", "audio"
-        if msg.voice:
-            return f"{self.emoji('voice')}", msg.voice.file_id, "", "voice"
-        if msg.animation:
-            return f"{self.emoji('gif')}", msg.animation.file_id, msg.caption or "", "animation"
-        if msg.video_note:
-            return f"{self.emoji('video_note')}", msg.video_note.file_id, "", "video_note"
-        return None, None, None, None
-
-    async def fetch_updates(self):
-        while self.running:
-            try:
-                for update in await self.bot.get_updates(offset=self.update_offset, timeout=1, read_timeout=5):
-                    self.update_offset = update.update_id + 1
-                    msg = update.message or update.edited_message
-                    if not msg:
-                        continue
-                    cid, uid = msg.chat.id, msg.from_user.id
-                    if uid in self.blacklist:
-                        continue
-                    cname = msg.chat.title or msg.chat.username or f"User_{cid}"
-                    uname = msg.from_user.first_name or msg.from_user.username or str(uid)
-                    if msg.text:
-                        display = msg.text; mtype = None; fid = None
+            if path.exists() and time.time() - path.stat().st_mtime < 3 * 86400:
+                data = path.read_bytes()
+            else:
+                async with self.sem:
+                    if aid > 0:
+                        r = await self.api("getUserProfilePhotos", user_id=aid, limit=1)
+                        fid = r["photos"][0][0]["file_id"] if r.get("total_count") else None
                     else:
-                        display, fid, cap, mtype = self.extract_media_info(msg)
-                        if not display:
-                            display = f"{self.emoji('media')}"; mtype = "unknown"
-                        if cap:
-                            display = f"{display} | {cap[:40]}"
-                    self.chats.setdefault(cid, {})["name"] = cname
-                    self.chats[cid]["last"] = display
-                    self.chats[cid]["time"] = datetime.now().strftime("%H:%M")
-                    self.messages.setdefault(cid, [])
-                    entry = {"from": uname, "text": display, "time": datetime.now().strftime("%H:%M:%S"),
-                             "type": "in", "msg_id": msg.message_id, "user_id": uid}
-                    if mtype:
-                        entry["media_type"] = mtype; entry["file_id"] = fid
-                    self.messages[cid].append(entry)
-                    if len(self.messages[cid]) > 200:
-                        self.messages[cid] = self.messages[cid][-200:]
-            except:
-                pass
-            await asyncio.sleep(1)
+                        c = await self.api("getChat", chat_id=aid)
+                        fid = (c.get("photo") or {}).get("small_file_id")
+                    if fid:
+                        data = await self.api.download(fid)
+                        path.write_bytes(data)
+        except Exception:
+            pass
+        self.av_state[aid] = "ok" if data else "none"
+        if data:
+            self.av_bytes[aid] = data
+            for k in [k for k in self.av_tx if k[0] == aid]:
+                del self.av_tx[k]
+            for w in self.query(AvatarW):
+                if w.aid == aid:
+                    w.refresh_av()
 
-    def render(self):
-        self.clear_screen()
-        upd = f" {Fore.GREEN}{self.emoji('update')} v{self.update_version}{Style.RESET_ALL}" if self.update_available else ""
-        print(f"{Fore.CYAN}@PyBotGram v{VERSION}{upd}{Style.RESET_ALL}")
-        print(f"{Fore.YELLOW}{self.emoji('user')} {self.me.first_name or self.me.username}{Style.RESET_ALL}  {Fore.RED}ЧС: {len(self.blacklist)}{Style.RESET_ALL}")
-        print()
-        clist = sorted(self.chats.items(), key=lambda x: x[1]["name"])
-        if clist:
-            print(f"{Fore.GREEN}CHATS ({len(clist)}){Style.RESET_ALL}")
-            for i, (cid, info) in enumerate(clist[:15], 1):
-                m = "\u2192" if cid == self.current_chat else " "
-                bl = f"{Fore.RED}[ЧС]{Style.RESET_ALL} " if info.get("user_id") in self.blacklist else ""
-                print(f"  {m} {Fore.YELLOW}{i}.{Style.RESET_ALL} {bl}{info['name'][:25]}")
-                last = self.truncate(info.get("last", ""), 35)
-                if last:
-                    print(f"     {Style.DIM}\u2514 {last}{Style.RESET_ALL}")
-        else:
-            print(f"{Style.DIM}No chats yet{Style.RESET_ALL}")
-            print(f"{Style.DIM}Write to bot in Telegram first{Style.RESET_ALL}")
-        if self.current_chat and self.current_chat in self.chats:
-            print()
-            print(f"{Fore.CYAN}\u2500\u2500\u2500 {self.chats[self.current_chat]['name']} \u2500\u2500\u2500{Style.RESET_ALL}")
-            for idx, m in enumerate(self.messages.get(self.current_chat, [])[-10:]):
-                arrow = "\u2192" if m.get('type') == 'out' else "\u2190"
-                color = Fore.GREEN if m.get('type') == 'out' else Fore.CYAN
-                n, t, mn = m['from'][:15], m['text'][:50], len(self.messages.get(self.current_chat, [])[-10:]) - idx
-                print(f"  {Style.DIM}[{m['time'][:5]}]{Style.RESET_ALL} {color}{arrow}{Style.RESET_ALL} {n}: {t}  {Style.DIM}({mn}){Style.RESET_ALL}")
-        th = os.get_terminal_size().lines
-        ul = 6 + len(clist) * 2 + len(self.messages.get(self.current_chat, [])[-10:]) + 2
-        for _ in range(max(0, th - ul - 3)):
-            print()
-        print(f"{Fore.CYAN}{'\u2500'*40}{Style.RESET_ALL}")
-        print(f"{Style.DIM}:h :b :s :p :d :v :a :send :r :fwd :del :info :find :update :emoji :q{Style.RESET_ALL}")
-        print(f"{Style.BRIGHT}> {Style.RESET_ALL}", end="", flush=True)
+    async def image_bytes(self, e: dict) -> bytes | None:
+        p = e.get("local")
+        if p and os.path.exists(p):
+            return await asyncio.to_thread(Path(p).read_bytes)
+        fid = e.get("img_id")
+        if not fid:
+            return None
+        f = CACHE_DIR / ("im_" + (e.get("img_u") or hashlib.md5(fid.encode()).hexdigest()))
+        if f.exists():
+            return f.read_bytes()
+        async with self.sem:
+            try:
+                data = await self.api.download(fid)
+            except Exception:
+                return None
+        f.write_bytes(data)
+        return data
 
-    async def send_message(self, cid, text):
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="body"):
+            with Vertical(id="side"):
+                with Horizontal(id="me"):
+                    yield AvatarW(0, "?", 4, 2, id="meav")
+                    with Vertical(id="meinfo"):
+                        yield Static("PyBotGram", id="metitle")
+                        yield Static("", id="mesub")
+                yield ListView(id="chats")
+                yield Static("No chats yet\n\nWrite to your bot\nin Telegram first", id="nochats")
+            with Vertical(id="main"):
+                yield Static(Text("Select a chat\n\nCtrl+P - commands   /help - help"), id="empty")
+                with Vertical(id="chatview"):
+                    with Horizontal(id="head"):
+                        yield AvatarW(0, "?", 6, 3, id="headav")
+                        with Vertical(id="headinfo"):
+                            yield Static("", id="htitle")
+                            yield Static("", id="hsub")
+                    yield VerticalScroll(id="msgs")
+                    yield Static("", id="replybar")
+                    yield Input(placeholder="Message\u2026  (/help for commands)", id="input")
+        yield Footer()
+
+    def on_mount(self):
+        self.boot()
+
+    @work
+    async def boot(self):
+        res, error = None, ""
+        if self.token and self.remember:
+            api = Api(self.token)
+            try:
+                res = (api, await api("getMe"), True)
+            except Exception as ex:
+                error = str(ex).replace(self.token, "***")
+                await api.close()
+        if not res:
+            res = await self.push_screen_wait(LoginScreen(error))
+        self.api, self.me, self.remember = res
+        self.token = self.api.token
+        self.save_session()
+        self.start()
+
+    def start(self):
+        self.set_status()
+        self.query_one("#meav", AvatarW).set(self.me["id"], self.me.get("first_name", "?"))
+        self.query_one("#input", Input).focus()
+        self.run_worker(self.poll(), exclusive=False)
+        self.run_worker(self.background_update_check(), exclusive=False)
+        self.set_interval(0.5, self.tick)
+        self.set_interval(5, self.flush)
+
+    def set_status(self):
+        dot = Text("\u25CF ", style="#7bc862" if self.online else "#e17076")
+        sub = Text(f"@{self.me.get('username', '-')}  ", style=DIM)
+        t = Text.assemble(sub, dot, ("online" if self.online else "reconnecting", DIM))
+        if self.update_ver:
+            t.append(f"  \u2191 v{self.update_ver}", style="#7bc862")
+        self.query_one("#mesub", Static).update(t)
+
+    async def tick(self):
+        if self.dirty_list:
+            self.dirty_list = False
+            await self.refresh_list()
+
+    async def poll(self):
+        offset = 0
+        while True:
+            try:
+                ups = await self.api("getUpdates", offset=offset, timeout=25,
+                                     allowed_updates=["message", "edited_message", "channel_post"])
+                if not self.online:
+                    self.online = True
+                    self.set_status()
+                for u in ups:
+                    offset = u["update_id"] + 1
+                    try:
+                        await self.on_update(u)
+                    except Exception as ex:
+                        self.err(ex)
+            except asyncio.CancelledError:
+                raise
+            except Exception as ex:
+                if self.online:
+                    self.online = False
+                    self.set_status()
+                if ("webhook" in str(ex).lower() or "conflict" in str(ex).lower()) and not self._warned:
+                    self._warned = True
+                    self.toast("getUpdates conflict: another client or a webhook uses this bot", True)
+                await asyncio.sleep(4)
+
+    def describe(self, m: dict):
+        if m.get("text"):
+            return m["text"], None, None, None
+        cap = m.get("caption") or ""
+
+        def thumb(o):
+            t = o.get("thumbnail") or o.get("thumb")
+            return (t["file_id"], t.get("file_unique_id")) if t else None
+
+        def lab(kind, extra=""):
+            s = f"{self.ico(kind)} {extra}".strip()
+            return f"{s}\n{cap}" if cap else s
+
+        if m.get("photo"):
+            sizes = m["photo"]
+            s = next((p for p in sizes if p["width"] >= 320), sizes[-1])
+            return lab("photo"), "photo", sizes[-1]["file_id"], (s["file_id"], s.get("file_unique_id"))
+        if m.get("sticker"):
+            s = m["sticker"]
+            img = thumb(s) if (s.get("is_animated") or s.get("is_video")) else (s["file_id"], s.get("file_unique_id"))
+            return lab("sticker", s.get("emoji", "")), "sticker", s["file_id"], img
+        if m.get("document"):
+            d = m["document"]
+            return lab("document", d.get("file_name", "file")), "document", d["file_id"], thumb(d)
+        if m.get("video"):
+            d = m["video"]
+            return lab("video", d.get("file_name", "video")), "video", d["file_id"], thumb(d)
+        if m.get("audio"):
+            d = m["audio"]
+            return lab("audio", d.get("file_name") or d.get("title", "audio")), "audio", d["file_id"], None
+        if m.get("voice"):
+            return lab("voice"), "voice", m["voice"]["file_id"], None
+        if m.get("animation"):
+            d = m["animation"]
+            return lab("animation"), "animation", d["file_id"], thumb(d)
+        if m.get("video_note"):
+            d = m["video_note"]
+            return lab("video_note"), "video_note", d["file_id"], thumb(d)
+        return lab("media"), "unknown", None, None
+
+    async def on_update(self, u: dict):
+        edited = "edited_message" in u
+        m = u.get("message") or u.get("edited_message") or u.get("channel_post")
+        if not m:
+            return
+        chat = m["chat"]
+        cid = chat["id"]
+        frm = m.get("from") or {}
+        uid = frm.get("id", cid)
+        if uid in self.blacklist:
+            return
+        sender = chat_name(frm) if frm else chat_name(chat)
+        text, mt, fid, img = self.describe(m)
+        info = self.chats.setdefault(cid, {})
+        info.update(name=chat_name(chat), type=chat.get("type", "private"), username=chat.get("username"))
+        if chat.get("type") == "private":
+            info["user_id"] = cid
+        msgs = self.messages.setdefault(cid, [])
+        if edited:
+            for e in msgs:
+                if e.get("msg_id") == m["message_id"]:
+                    e["text"], e["edited"] = text, True
+                    self.dirty_save.add(cid)
+                    if cid == self.cur:
+                        await self.render_chat()
+                    return
+        ts = int(m.get("date", time.time()))
+        e = {"from": sender, "text": text, "time": datetime.fromtimestamp(ts).strftime("%H:%M:%S"), "ts": ts,
+             "type": "in", "msg_id": m["message_id"], "user_id": uid, "username": frm.get("username")}
+        if mt:
+            e["media_type"], e["file_id"] = mt, fid
+        if img:
+            e["img_id"], e["img_u"] = img
+        rt = m.get("reply_to_message")
+        if rt:
+            e["reply"] = f"{chat_name(rt.get('from') or rt['chat'])}: {self.describe(rt)[0][:40]}".replace("\n", " ")
+        flat = text.replace("\n", " ")
+        info["last"] = f"{sender}: {flat}" if cid < 0 else flat
+        info["time"], info["ts"] = e["time"][:5], ts
+        if cid != self.cur:
+            info["unread"] = info.get("unread", 0) + 1
+        msgs.append(e)
+        del msgs[:-MAX_MSGS]
+        self.dirty_save.add(cid)
+        self.dirty_list = True
+        if cid == self.cur:
+            await self.append_entry(e)
+
+    async def refresh_list(self):
+        async with self._list_lock:
+            lv = self.query_one("#chats", ListView)
+            order = sorted(self.chats, key=lambda c: self.chats[c].get("ts", 0), reverse=True)
+            sig = tuple((c, self.chats[c].get("last"), self.chats[c].get("time"), self.chats[c].get("unread", 0),
+                         self.chats[c].get("user_id") in self.blacklist) for c in order)
+            self.query_one("#nochats").display = not order
+            if sig == self._sig:
+                return
+            self._sig = sig
+            keep = self.order[lv.index] if lv.index is not None and lv.index < len(self.order) else self.cur
+            self.order = order
+            await lv.clear()
+            if order:
+                await lv.extend([ChatItem(c) for c in order])
+                target = keep if keep in order else self.cur
+                lv.index = order.index(target) if target in order else 0
+
+    @on(ListView.Selected, "#chats")
+    async def chat_selected(self, ev: ListView.Selected):
+        if isinstance(ev.item, ChatItem):
+            await self.open_chat(ev.item.cid)
+
+    async def open_chat(self, cid: int):
+        self.cur = cid
+        self.chats[cid]["unread"] = 0
+        self.clear_reply()
+        self.dirty_list = True
+        self.query_one("#empty").display = False
+        self.query_one("#chatview").display = True
+        info = self.chats[cid]
+        name = info.get("name", "?")
+        self.query_one("#headav", AvatarW).set(cid, name)
+        self.query_one("#htitle", Static).update(Text(name, no_wrap=True, overflow="ellipsis"))
+        kind = info.get("type") or ("private" if cid > 0 else "group")
+        sub = f"@{info['username']}" if info.get("username") else kind
+        self.query_one("#hsub", Static).update(Text(sub, style=DIM))
+        if cid < 0:
+            self.run_worker(self.member_count(cid), exclusive=False)
+        await self.render_chat()
+        self.query_one("#input", Input).focus()
+
+    async def member_count(self, cid: int):
         try:
-            msg = await self.bot.send_message(chat_id=cid, text=text)
-            self.record_outgoing(cid, text, msg.message_id)
-            return True
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} Error: {e}{Style.RESET_ALL}")
-            await asyncio.sleep(1)
-            return False
+            n = await self.api("getChatMemberCount", chat_id=cid)
+            if cid == self.cur:
+                kind = self.chats[cid].get("type", "group")
+                self.query_one("#hsub", Static).update(Text(f"{kind} \u00B7 {n} members", style=DIM))
+        except Exception:
+            pass
 
-    def record_outgoing(self, cid, text, mid):
-        self.messages.setdefault(cid, []).append(
-            {"from": "You", "text": text, "time": datetime.now().strftime("%H:%M:%S"), "type": "out", "msg_id": mid})
-        self.last_outgoing[cid] = mid
-        if cid in self.chats:
-            self.chats[cid]["last"] = text
-            self.chats[cid]["time"] = datetime.now().strftime("%H:%M")
-        self.save_chat_history(cid)
+    def rows_for(self, e: dict, prev: dict | None) -> list:
+        rows = []
+        if e.get("ts") and (not prev or not prev.get("ts") or day_label(prev["ts"]) != day_label(e["ts"])):
+            rows.append(Static(Text(day_label(e["ts"])), classes="dsep"))
+        out = e.get("type") == "out"
+        grp = self.cur is not None and self.cur < 0 and not out
+        kids = []
+        if grp:
+            kids.append(AvatarW(e.get("user_id", self.cur), e["from"], 4, 2, classes="mav"))
+        kids.append(Bubble(e, grp))
+        rows.append(Horizontal(*kids, classes="row out" if out else "row in"))
+        return rows
 
-    def guess_media_type(self, path):
-        ext = Path(path).suffix.lower()
-        img = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tiff"}
-        vid = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}
-        aud = {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma"}
-        if ext in img: return "photo"
-        if ext in vid: return "video"
-        if ext in aud: return "audio"
-        if ext == ".webp": return "sticker"
-        if ext == ".oga": return "voice"
+    async def render_chat(self):
+        async with self._chat_lock:
+            box = self.query_one("#msgs", VerticalScroll)
+            await box.remove_children()
+            self._selb = None
+            widgets, prev = [], None
+            shown = self.messages.get(self.cur, [])[-80:]
+            for e in shown:
+                widgets += self.rows_for(e, prev)
+                prev = e
+            self._shown = {id(e) for e in shown}
+            if widgets:
+                await box.mount_all(widgets)
+            box.call_after_refresh(box.scroll_end, animate=False)
+
+    async def append_entry(self, e: dict):
+        async with self._chat_lock:
+            if id(e) in self._shown:
+                return
+            self._shown.add(id(e))
+            msgs = self.messages.get(self.cur, [])
+            idx = next((i for i, x in enumerate(msgs) if x is e), 0)
+            prev = msgs[idx - 1] if idx else None
+            box = self.query_one("#msgs", VerticalScroll)
+            at_bottom = box.scroll_y >= box.max_scroll_y - 2
+            await box.mount(*self.rows_for(e, prev))
+            if at_bottom or e.get("type") == "out":
+                box.call_after_refresh(box.scroll_end, animate=False)
+
+    def set_reply(self, e: dict):
+        if self._selb is not None:
+            self._selb.remove_class("sel")
+        self.reply_to = e
+        bar = self.query_one("#replybar", Static)
+        t = Text(f"{self.ico('reply')} {e['from']}: ", style=f"bold {ACCENT}")
+        t.append(e.get("text", "").replace("\n", " ")[:70], style=DIM)
+        t.append("   (Esc to cancel)", style=DIM)
+        bar.update(t)
+        bar.display = True
+        for b in self.query(Bubble):
+            if b.e is e:
+                b.add_class("sel")
+                self._selb = b
+        self.query_one("#input", Input).focus()
+
+    def clear_reply(self):
+        if self._selb is not None:
+            self._selb.remove_class("sel")
+            self._selb = None
+        self.reply_to = None
+        self.query_one("#replybar").display = False
+
+    def reply_params(self):
+        return {"message_id": self.reply_to["msg_id"]} if self.reply_to and self.reply_to.get("msg_id") else None
+
+    def reply_quote(self):
+        r = self.reply_to
+        return f"{r['from']}: {r.get('text', '')[:40]}".replace("\n", " ") if r else None
+
+    def action_esc(self):
+        if self.reply_to:
+            self.clear_reply()
+        elif self.cur is not None:
+            self.cur = None
+            self.query_one("#chatview").display = False
+            self.query_one("#empty").display = True
+            self.query_one("#chats").focus()
+
+    def action_sidebar(self):
+        s = self.query_one("#side")
+        s.display = not s.display
+
+    def action_scroll(self, d: int):
+        box = self.query_one("#msgs", VerticalScroll)
+        box.scroll_page_down() if d > 0 else box.scroll_page_up()
+
+    async def action_step(self, d: int):
+        if not self.order:
+            return
+        i = self.order.index(self.cur) + d if self.cur in self.order else 0
+        await self.open_chat(self.order[i % len(self.order)])
+
+    async def action_quit(self):
+        self.flush()
+        if self.api:
+            try:
+                await self.api.close()
+            except Exception:
+                pass
+        self.exit()
+
+    def get_system_commands(self, screen):
+        yield from super().get_system_commands(screen)
+        if SystemCommand is None:
+            return
+        for title, help_, fn in (
+            ("Help", "Commands and shortcuts", self.cmd_help),
+            ("Bot info", "Show bot account", self.cmd_me),
+            ("Blacklist", "Show blocked users", self.cmd_blocklist),
+            ("Check for updates", "Update from GitHub", self.cmd_update),
+            ("Toggle emoji", "Emoji icons on/off", self.cmd_emoji),
+            ("Clear all history", "Delete local history", self.cmd_clearall),
+            ("Logout", "Forget token and quit", self.cmd_logout),
+        ):
+            yield SystemCommand(title, help_, (lambda f=fn: self.run_worker(f(""))))
+
+    @on(Input.Submitted, "#input")
+    async def submitted(self, ev: Input.Submitted):
+        raw = ev.value.strip()
+        ev.input.value = ""
+        if raw:
+            await self.handle(raw)
+
+    async def handle(self, raw: str):
+        if raw.startswith("//"):
+            return await self.send_text(raw[1:])
+        if raw[0] in "/:":
+            cmd, _, arg = raw[1:].partition(" ")
+            cmd = ALIASES.get(cmd.lower(), cmd.lower())
+            fn = getattr(self, "cmd_" + cmd, None) if cmd.isalpha() else None
+            if fn:
+                return await fn(arg.strip())
+            if raw[0] == "/":
+                return self.toast(f"Unknown command /{cmd}. Use //text to send a leading slash.", True)
+        await self.send_text(raw)
+
+    async def record_out(self, cid: int, text: str, mid: int, **extra):
+        now = datetime.now()
+        e = {"from": "You", "text": text, "time": now.strftime("%H:%M:%S"), "ts": int(now.timestamp()),
+             "type": "out", "msg_id": mid, "user_id": self.me["id"], **extra}
+        if self.reply_to and cid == self.cur:
+            e["reply"] = self.reply_quote()
+        msgs = self.messages.setdefault(cid, [])
+        msgs.append(e)
+        del msgs[:-MAX_MSGS]
+        info = self.chats.setdefault(cid, {"name": str(cid)})
+        info.update(last="You: " + text.replace("\n", " "), time=e["time"][:5], ts=e["ts"])
+        self.dirty_save.add(cid)
+        self.dirty_list = True
+        if cid == self.cur:
+            await self.append_entry(e)
+            self.clear_reply()
+
+    async def send_text(self, text: str):
+        cid = self.need_chat()
+        if cid is None:
+            return
+        try:
+            r = await self.api("sendMessage", chat_id=cid, text=text, reply_parameters=self.reply_params())
+        except Exception as ex:
+            return self.err(ex)
+        await self.record_out(cid, text, r["message_id"])
+
+    @staticmethod
+    def guess_kind(path: Path) -> str:
+        ext = path.suffix.lower()
+        if ext == ".gif":
+            return "animation"
+        if ext in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}:
+            return "photo"
+        if ext in {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm"}:
+            return "video"
+        if ext == ".oga":
+            return "voice"
+        if ext in {".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a", ".wma"}:
+            return "audio"
         return "document"
 
-    async def send_sticker(self, cid, value):
-        try:
-            p = Path(value)
-            if p.exists():
-                with open(p, "rb") as f:
-                    msg = await self.bot.send_sticker(chat_id=cid, sticker=f)
-            else:
-                msg = await self.bot.send_sticker(chat_id=cid, sticker=value)
-            self.record_outgoing(cid, f"{self.emoji('sticker')}", msg.message_id)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Sticker sent{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def send_photo(self, cid, path, cap=""):
-        try:
-            with open(path, "rb") as f:
-                msg = await self.bot.send_photo(chat_id=cid, photo=f, caption=cap or None)
-            self.record_outgoing(cid, f"{self.emoji('photo')} {cap}" if cap else f"{self.emoji('photo')}", msg.message_id)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Photo sent{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def send_document(self, cid, path, cap=""):
-        try:
-            fn = Path(path).name
-            with open(path, "rb") as f:
-                msg = await self.bot.send_document(chat_id=cid, document=f, caption=cap or None)
-            self.record_outgoing(cid, f"{self.emoji('doc')} {fn}{' | ' + cap if cap else ''}", msg.message_id)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Document sent{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def send_video(self, cid, path, cap=""):
-        try:
-            fn = Path(path).name
-            with open(path, "rb") as f:
-                msg = await self.bot.send_video(chat_id=cid, video=f, caption=cap or None)
-            self.record_outgoing(cid, f"{self.emoji('video')} {fn}{' | ' + cap if cap else ''}", msg.message_id)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Video sent{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def send_audio(self, cid, path, cap=""):
-        try:
-            fn = Path(path).name
-            with open(path, "rb") as f:
-                msg = await self.bot.send_audio(chat_id=cid, audio=f, caption=cap or None)
-            self.record_outgoing(cid, f"{self.emoji('audio')} {fn}{' | ' + cap if cap else ''}", msg.message_id)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Audio sent{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def send_voice(self, cid, path):
-        try:
-            with open(path, "rb") as f:
-                msg = await self.bot.send_voice(chat_id=cid, voice=f)
-            self.record_outgoing(cid, f"{self.emoji('voice')}", msg.message_id)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Voice sent{Style.RESET_ALL}")
-        except Exception as e:
-            print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def send_media(self, cid, path, cap=""):
-        path = path.strip().strip("'\"")
-        if not os.path.exists(path):
-            print(f"\n{Fore.RED}{self.emoji('cross')} File not found: {path}{Style.RESET_ALL}")
-            await asyncio.sleep(1)
+    async def send_file(self, kind: str, arg: str):
+        cid = self.need_chat()
+        if cid is None:
             return
-        t = self.guess_media_type(path)
-        m = {"sticker": self.send_sticker, "photo": self.send_photo, "video": self.send_video,
-             "audio": self.send_audio, "voice": self.send_voice}
-        await m.get(t, self.send_document)(cid, path, cap)
-
-    async def resolve_target(self, target):
-        clean = target.lstrip("@")
-        if clean.isdigit():
-            return int(clean), f"ID{clean}"
         try:
-            cname = f"@{clean}"
-            s = await self.bot.send_message(chat_id=cname, text=".")
-            await self.bot.delete_message(chat_id=s.chat.id, message_id=s.message_id)
-            return s.chat.id, cname
-        except:
+            parts = shlex.split(arg, posix=(os.name != "nt"))
+        except ValueError:
+            parts = arg.split(" ", 1)
+        if not parts:
+            return self.toast("Usage: /p path [caption]", True)
+        raw, cap = parts[0].strip("'\""), " ".join(parts[1:])
+        p = Path(raw).expanduser()
+        method, field = KINDS[kind], kind
+        rp = self.reply_params()
+        try:
+            if p.is_file():
+                data = {"chat_id": str(cid)}
+                if cap:
+                    data["caption"] = cap
+                if rp:
+                    data["reply_parameters"] = json.dumps(rp)
+                with open(p, "rb") as f:
+                    r = await self.api.upload(method, data, {field: (p.name, f)})
+                label = f"{self.ico(kind)} {p.name}"
+                local = str(p.resolve()) if kind == "photo" or (kind == "sticker" and p.suffix.lower() == ".webp") else None
+            elif kind == "sticker":
+                r = await self.api(method, chat_id=cid, sticker=raw, reply_parameters=rp)
+                label, local = self.ico("sticker"), None
+            else:
+                return self.toast(f"File not found: {raw}", True)
+        except Exception as ex:
+            return self.err(ex)
+        extra = {"media_type": kind}
+        if local:
+            extra["local"] = local
+        await self.record_out(cid, label + (f"\n{cap}" if cap else ""), r["message_id"], **extra)
+
+    async def cmd_photo(self, a): await self.send_file("photo", a)
+    async def cmd_document(self, a): await self.send_file("document", a)
+    async def cmd_video(self, a): await self.send_file("video", a)
+    async def cmd_audio(self, a): await self.send_file("audio", a)
+    async def cmd_voice(self, a): await self.send_file("voice", a)
+    async def cmd_sticker(self, a): await self.send_file("sticker", a)
+
+    async def cmd_send(self, arg):
+        first = arg.strip().split(" ", 1)[0].strip("'\"")
+        await self.send_file(self.guess_kind(Path(first)) if first else "document", arg)
+
+    async def cmd_r(self, arg):
+        if not arg:
+            return self.toast("Usage: /r text", True)
+        if self.cur is None:
+            return self.need_chat()
+        if not self.reply_to:
+            last = next((e for e in reversed(self.messages.get(self.cur, [])) if e.get("type") == "in"), None)
+            if not last:
+                return self.toast("Nothing to reply to", True)
+            self.reply_to = last
+        await self.send_text(arg)
+
+    async def resolve_chat(self, target: str):
+        s = target.lstrip("@")
+        if s.lstrip("-").isdigit():
+            return int(s), f"ID{s}"
+        try:
+            c = await self.api("getChat", chat_id=f"@{s}")
+            return c["id"], chat_name(c)
+        except Exception:
             return None, None
 
-    async def resolve_user_id(self, target):
-        clean = target.lstrip("@")
-        if clean.isdigit():
-            return int(clean)
-        for cid in ([self.current_chat] if self.current_chat else list(self.chats.keys())):
+    def message_target(self):
+        if self.reply_to:
+            return self.reply_to
+        return next((e for e in reversed(self.messages.get(self.cur, [])) if e.get("type") == "in" and e.get("msg_id")), None)
+
+    async def cmd_fwd(self, arg):
+        if self.need_chat() is None:
+            return
+        if not arg:
+            return self.toast("Usage: /fwd @user", True)
+        e = self.message_target()
+        if not e:
+            return self.toast("Nothing to forward", True)
+        tid, tn = await self.resolve_chat(arg)
+        if not tid:
+            return self.toast("Target not found", True)
+        try:
+            await self.api("forwardMessage", chat_id=tid, from_chat_id=self.cur, message_id=e["msg_id"])
+            self.toast(f"Forwarded to {tn}")
+        except Exception as ex:
+            self.err(ex)
+
+    async def cmd_del(self, arg):
+        cid = self.need_chat()
+        if cid is None:
+            return
+        msgs = self.messages.get(cid, [])
+        e = self.reply_to if self.reply_to and self.reply_to.get("type") == "out" else \
+            next((x for x in reversed(msgs) if x.get("type") == "out" and x.get("msg_id")), None)
+        if not e:
+            return self.toast("Nothing to delete", True)
+        try:
+            await self.api("deleteMessage", chat_id=cid, message_id=e["msg_id"])
+        except Exception as ex:
+            return self.err(ex)
+        msgs[:] = [x for x in msgs if x is not e]
+        self.clear_reply()
+        self.dirty_save.add(cid)
+        await self.render_chat()
+        self.toast("Deleted")
+
+    async def cmd_mes(self, arg):
+        target, _, text = arg.partition(" ")
+        if not target or not text.strip():
+            return self.toast("Usage: /mes @user text", True)
+        s = target.lstrip("@")
+        try:
+            r = await self.api("sendMessage", chat_id=int(s) if s.lstrip("-").isdigit() else f"@{s}", text=text.strip())
+        except Exception as ex:
+            return self.err(ex)
+        cid = r["chat"]["id"]
+        self.chats.setdefault(cid, {}).update(name=chat_name(r["chat"]), type=r["chat"].get("type", "private"),
+                                              username=r["chat"].get("username"))
+        if cid > 0:
+            self.chats[cid]["user_id"] = cid
+        await self.open_chat(cid)
+        await self.record_out(cid, text.strip(), r["message_id"])
+
+
+    async def cmd_help(self, arg):
+        t = Text()
+        for k, d in HELP_KEYS + [("", "")] + HELP:
+            if not k:
+                t.append("\n")
+                continue
+            t.append(f"{k:<24}", style=f"bold {ACCENT}")
+            t.append(d + "\n")
+        self.push_screen(TextModal(f"PyBotGram v{VERSION}", t))
+
+    async def cmd_me(self, arg):
+        m = self.me
+        t = Text()
+        for k, v in (("Name", " ".join(x for x in (m.get("first_name"), m.get("last_name")) if x)), ("ID", m["id"]),
+                     ("Username", f"@{m['username']}" if m.get("username") else "-"), ("Version", f"v{VERSION}")):
+            t.append(f"{k:<10}", style=f"bold {ACCENT}")
+            t.append(f"{v}\n")
+        self.push_screen(TextModal("Bot info", t))
+
+    async def cmd_info(self, arg):
+        cid = self.need_chat()
+        if cid is None:
+            return
+        i = self.chats.get(cid, {})
+        rows = [("Name", i.get("name", "-")), ("ID", cid)]
+        try:
+            c = await self.api("getChat", chat_id=cid)
+            rows.append(("Type", c.get("type")))
+            if c.get("username"):
+                rows.append(("Username", "@" + c["username"]))
+            if c.get("description") or c.get("bio"):
+                rows.append(("About", (c.get("description") or c.get("bio"))[:200]))
+            if cid < 0:
+                rows.append(("Members", await self.api("getChatMemberCount", chat_id=cid)))
+        except Exception:
+            pass
+        rows.append(("Stored", f"{len(self.messages.get(cid, []))} msgs"))
+        t = Text()
+        for k, v in rows:
+            t.append(f"{k:<10}", style=f"bold {ACCENT}")
+            t.append(f"{v}\n")
+        self.push_screen(TextModal("Chat info", t))
+
+    async def cmd_find(self, arg):
+        if not arg:
+            return self.toast("Usage: /find text", True)
+        q = arg.lower()
+        scope = [self.cur] if self.cur is not None else list(self.messages)
+        t, n = Text(), 0
+        for cid in scope:
+            for e in self.messages.get(cid, []):
+                if q in e.get("text", "").lower():
+                    n += 1
+                    if n <= 40:
+                        arrow = "\u2192" if e.get("type") == "out" else "\u2190"
+                        where = f"{self.chats.get(cid, {}).get('name', cid)[:14]} " if self.cur is None else ""
+                        t.append(f"[{e['time'][:5]}] {arrow} {where}{e['from'][:14]}: ", style=DIM)
+                        t.append(e["text"].replace("\n", " ")[:70] + "\n")
+        if not n:
+            t.append("No results", style=DIM)
+        self.push_screen(TextModal(f'Search "{arg}" ({n})', t))
+
+    def ask(self, q: str, fn):
+        self.push_screen(Confirm(q), lambda ok: ok and self.run_worker(fn()))
+
+    async def cmd_clear(self, arg):
+        cid = self.need_chat()
+        if cid is None:
+            return
+
+        async def go():
+            self.messages[cid] = []
+            self.chats[cid].update(last="", time="")
+            (HISTORY_DIR / f"chat_{cid}.json").unlink(missing_ok=True)
+            self.dirty_save.discard(cid)
+            self.dirty_list = True
+            await self.render_chat()
+        self.ask("Clear this chat's local history?", go)
+
+    async def cmd_clearall(self, arg):
+        async def go():
+            self.messages.clear()
+            self.chats.clear()
+            self.dirty_save.clear()
+            for f in HISTORY_DIR.glob("chat_*.json"):
+                f.unlink()
+            self.cur = None
+            self.query_one("#chatview").display = False
+            self.query_one("#empty").display = True
+            self.dirty_list = True
+            self._sig = None
+        self.ask("Delete ALL local history?", go)
+
+    async def resolve_user(self, arg: str) -> int | None:
+        s = arg.lstrip("@")
+        if s.lstrip("-").isdigit():
+            return int(s)
+        low = s.lower()
+        for cid, i in self.chats.items():
+            if cid > 0 and ((i.get("username") or "").lower() == low or i.get("name", "").lstrip("@").lower() == low):
+                return cid
+        for e in self.messages.get(self.cur, []):
+            if e.get("user_id") and ((e.get("username") or "").lower() == low or e["from"].lower() == low):
+                return e["user_id"]
+        if self.cur is not None and self.cur < 0:
             try:
-                for m in await self.bot.get_chat_administrators(cid):
-                    if (m.user.username and m.user.username.lower() == clean.lower()) or \
-                       (m.user.first_name and m.user.first_name.lower() == clean.lower()):
-                        return m.user.id
-            except:
+                for m in await self.api("getChatAdministrators", chat_id=self.cur):
+                    u = m["user"]
+                    if (u.get("username") or "").lower() == low or u.get("first_name", "").lower() == low:
+                        return u["id"]
+            except Exception:
                 pass
-            try:
-                return (await self.bot.get_chat_member(cid, f"@{clean}")).user.id
-            except:
-                pass
-        return None
+        try:
+            return (await self.api("getChat", chat_id=f"@{s}"))["id"]
+        except Exception:
+            return None
 
-    async def show_help(self):
-        self.clear_screen()
-        print(f"{Fore.CYAN}PYBOTGRAM HELP v{VERSION}{Style.RESET_ALL}")
-        print()
-        cmds = [
-            ("[number]", "Select chat by number"),
-            (":b", "Exit current chat"),
-            (":r text", "Reply to last message"),
-            (":fwd @user", "Forward last message"),
-            (":del", "Delete last sent message"),
-            (":mes @user text", "Send to username/ID"),
-            (":s path/id", "Send sticker"),
-            (":p path [cap]", "Send photo"),
-            (":d path [cap]", "Send document"),
-            (":v path [cap]", "Send video"),
-            (":a path [cap]", "Send audio"),
-            (":voice path", "Send voice"),
-            (":send path", "Auto-detect and send"),
-            (":info", "Chat info"),
-            (":find text", "Search history"),
-            (":clear", "Clear local history"),
-            (":block @user", "Add to blacklist"),
-            (":unblock @user", "Remove from blacklist"),
-            (":blocklist", "Show blacklist"),
-            (":ban @user", "Ban from group"),
-            (":unban @user", "Unban user"),
-            (":kick @user", "Kick from group"),
-            (":mute @user", "Mute user"),
-            (":unmute @user", "Unmute user"),
-            (":update", "Check for updates"),
-            (":emoji", "Toggle emoji on/off"),
-            (":set", "Settings"),
-            (":h", "This help"),
-            (":q", "Quit"),
-        ]
-        for cmd, desc in cmds:
-            print(f"  {Fore.YELLOW}{cmd:<20}{Style.RESET_ALL} {desc}")
-        print()
-        print(f"{Style.DIM}Just type a message to send to current chat{Style.RESET_ALL}")
-        input(f"{Style.DIM}Press Enter...{Style.RESET_ALL}")
-
-    async def settings_menu(self):
-        while True:
-            self.clear_screen()
-            emoji_status = f"{Fore.GREEN}ON{Style.RESET_ALL}" if self.use_emoji else f"{Fore.RED}OFF{Style.RESET_ALL}"
-            print(f"{Fore.CYAN}PYBOTGRAM SETTINGS{Style.RESET_ALL}")
-            print()
-            print(f"  {Fore.YELLOW}[1]{Style.RESET_ALL} Bot info")
-            print(f"  {Fore.YELLOW}[2]{Style.RESET_ALL} Logout")
-            print(f"  {Fore.YELLOW}[3]{Style.RESET_ALL} Blacklist ({len(self.blacklist)})")
-            print(f"  {Fore.YELLOW}[4]{Style.RESET_ALL} Clear all history")
-            print(f"  {Fore.YELLOW}[5]{Style.RESET_ALL} Emoji: {emoji_status}")
-            print(f"  {Fore.YELLOW}[6]{Style.RESET_ALL} Check for updates")
-            print(f"  {Fore.YELLOW}[0]{Style.RESET_ALL} Back")
-            print()
-            c = input(f"{Style.BRIGHT}> {Style.RESET_ALL}").strip()
-            if c == "0":
-                break
-            elif c == "1":
-                self.clear_screen()
-                print(f"{Fore.CYAN}Bot info{Style.RESET_ALL}\n")
-                print(f"  Name: {self.me.first_name}")
-                if self.me.last_name: print(f"  Last: {self.me.last_name}")
-                print(f"  ID: {self.me.id}")
-                if self.me.username: print(f"  Username: @{self.me.username}")
-                print(f"  Version: v{VERSION}")
-                print()
-                input(f"{Style.DIM}Press Enter...{Style.RESET_ALL}")
-            elif c == "2":
-                if input(f"{Fore.RED}Logout? (y/n):{Style.RESET_ALL} ").strip().lower() == 'y':
-                    self.remember = False; self.token = None; self.save_session(); self.running = False; return
-            elif c == "3":
-                await self.show_blocklist()
-            elif c == "4":
-                if input(f"{Fore.RED}Clear ALL history? (y/n):{Style.RESET_ALL} ").strip().lower() == 'y':
-                    self.messages = {}; self.chats = {}
-                    for f in Path(HISTORY_DIR).glob("chat_*.json"): f.unlink()
-                    print(f"{Fore.GREEN}{self.emoji('check')} History cleared{Style.RESET_ALL}")
-                    await asyncio.sleep(1)
-            elif c == "5":
-                self.use_emoji = not self.use_emoji
-                self.save_session()
-                print(f"{Fore.GREEN}Emoji {'ON' if self.use_emoji else 'OFF'}{Style.RESET_ALL}")
-                await asyncio.sleep(1)
-            elif c == "6":
-                await self.perform_update()
-
-    async def show_blocklist(self):
-        self.clear_screen()
-        print(f"{Fore.CYAN}BLACKLIST ({len(self.blacklist)}){Style.RESET_ALL}\n")
-        if self.blacklist:
-            for uid in sorted(self.blacklist):
-                print(f"  {Fore.RED}{self.emoji('bullet')}{Style.RESET_ALL} {uid}")
-        else:
-            print(f"  {Style.DIM}Blacklist is empty{Style.RESET_ALL}")
-        print(f"\n{Style.DIM}:block @user | :unblock @user{Style.RESET_ALL}")
-        input(f"{Style.DIM}Press Enter...{Style.RESET_ALL}")
-
-    async def block_user(self, target):
-        uid, name = await self.resolve_target(target)
+    async def cmd_block(self, arg):
+        uid = await self.resolve_user(arg) if arg else (self.cur if self.cur and self.cur > 0 else None)
         if not uid:
-            uid = await self.resolve_user_id(target)
-        if uid:
-            self.blacklist.add(uid); self.save_blacklist()
-            print(f"\n{Fore.RED}[ЧС] {uid} blocked{Style.RESET_ALL}")
-        else:
-            print(f"\n{Fore.RED}{self.emoji('cross')} User not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
+            return self.toast("User not found (usage: /block @user)", True)
+        self.blacklist.add(uid)
+        self.save_blacklist()
+        self._sig = None
+        self.dirty_list = True
+        self.toast(f"Blocked {uid}")
 
-    async def unblock_user(self, target):
-        clean = target.lstrip("@")
-        if clean.isdigit():
-            uid = int(clean)
-            if uid in self.blacklist:
-                self.blacklist.discard(uid); self.save_blacklist()
-                print(f"\n{Fore.GREEN}{self.emoji('check')} {uid} unblocked{Style.RESET_ALL}")
-            else:
-                print(f"\n{Fore.YELLOW}[!] Not in blacklist{Style.RESET_ALL}")
-        else:
-            for uid in list(self.blacklist):
-                try:
-                    chat = await self.bot.get_chat(uid)
-                    if chat.username and chat.username.lower() == clean.lower():
-                        self.blacklist.discard(uid); self.save_blacklist()
-                        print(f"\n{Fore.GREEN}{self.emoji('check')} @{clean} unblocked{Style.RESET_ALL}")
-                        await asyncio.sleep(1); return
-                except:
-                    pass
-            print(f"\n{Fore.RED}{self.emoji('cross')} @{clean} not in blacklist{Style.RESET_ALL}")
-        await asyncio.sleep(1)
+    async def cmd_unblock(self, arg):
+        uid = await self.resolve_user(arg) if arg else None
+        if uid not in self.blacklist:
+            return self.toast("Not in blacklist", True)
+        self.blacklist.discard(uid)
+        self.save_blacklist()
+        self._sig = None
+        self.dirty_list = True
+        self.toast(f"Unblocked {uid}")
 
-    async def ban_user(self, target):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a group first{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        uid = await self.resolve_user_id(target)
-        if uid:
-            try:
-                await self.bot.ban_chat_member(chat_id=self.current_chat, user_id=uid)
-                print(f"\n{Fore.RED}[BAN] {uid}{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.RED}{self.emoji('cross')} Not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
+    async def cmd_blocklist(self, arg):
+        t = Text()
+        names = {i.get("user_id"): i.get("name") for i in self.chats.values()}
+        for uid in sorted(self.blacklist):
+            t.append("\u25CF ", style="#e17076")
+            t.append(f"{uid}  {names.get(uid) or ''}\n")
+        if not self.blacklist:
+            t.append("Blacklist is empty", style=DIM)
+        t.append("\n/block @user  /unblock @user", style=DIM)
+        self.push_screen(TextModal(f"Blacklist ({len(self.blacklist)})", t))
 
-    async def unban_user(self, target):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a group first{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        uid = await self.resolve_user_id(target)
-        if uid:
-            try:
-                await self.bot.unban_chat_member(chat_id=self.current_chat, user_id=uid)
-                print(f"\n{Fore.GREEN}[UNBAN] {uid}{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.RED}{self.emoji('cross')} Not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def kick_user(self, target):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a group first{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        uid = await self.resolve_user_id(target)
-        if uid:
-            try:
-                await self.bot.ban_chat_member(chat_id=self.current_chat, user_id=uid)
-                await self.bot.unban_chat_member(chat_id=self.current_chat, user_id=uid)
-                print(f"\n{Fore.YELLOW}[KICK] {uid}{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.RED}{self.emoji('cross')} Not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def mute_user(self, target):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a group first{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        uid = await self.resolve_user_id(target)
-        if uid:
-            try:
-                await self.bot.restrict_chat_member(chat_id=self.current_chat, user_id=uid, permissions=ChatPermissions(can_send_messages=False))
-                print(f"\n{Fore.YELLOW}[MUTE] {uid}{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.RED}{self.emoji('cross')} Not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def unmute_user(self, target):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a group first{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        uid = await self.resolve_user_id(target)
-        if uid:
-            try:
-                await self.bot.restrict_chat_member(chat_id=self.current_chat, user_id=uid,
-                    permissions=ChatPermissions(can_send_messages=True, can_send_media_messages=True,
-                                                can_send_other_messages=True, can_add_web_page_previews=True))
-                print(f"\n{Fore.GREEN}[UNMUTE] {uid}{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.RED}{self.emoji('cross')} Not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def reply_last(self, text):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a chat{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        last = None
-        for m in reversed(self.messages.get(self.current_chat, [])):
-            if m.get('type') == 'in' and 'msg_id' in m: last = m['msg_id']; break
-        if last:
-            try:
-                msg = await self.bot.send_message(chat_id=self.current_chat, text=text, reply_to_message_id=last)
-                self.record_outgoing(self.current_chat, f"{self.emoji('reply')} {text}", msg.message_id)
-                print(f"\n{Fore.GREEN}{self.emoji('check')} Reply sent{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.YELLOW}[!] Nothing to reply to{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def forward_last(self, target):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a chat{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        last = None
-        for m in reversed(self.messages.get(self.current_chat, [])):
-            if m.get('type') == 'in' and 'msg_id' in m: last = m['msg_id']; break
-        if not last: print(f"\n{Fore.YELLOW}[!] Nothing to forward{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        tid, tn = await self.resolve_target(target)
-        if tid:
-            try:
-                await self.bot.forward_message(chat_id=tid, from_chat_id=self.current_chat, message_id=last)
-                print(f"\n{Fore.GREEN}{self.emoji('check')} Forwarded to {tn}{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.RED}{self.emoji('cross')} Target not found{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def delete_last(self):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a chat{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        mid = self.last_outgoing.get(self.current_chat)
-        if mid:
-            try:
-                await self.bot.delete_message(chat_id=self.current_chat, message_id=mid)
-                msgs = self.messages.get(self.current_chat, [])
-                for m in msgs:
-                    if m.get('msg_id') == mid: msgs.remove(m); break
-                self.save_chat_history(self.current_chat)
-                print(f"\n{Fore.GREEN}{self.emoji('check')} Deleted{Style.RESET_ALL}")
-            except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        else: print(f"\n{Fore.YELLOW}[!] Nothing to delete{Style.RESET_ALL}")
-        await asyncio.sleep(1)
-
-    async def show_chat_info(self):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a chat{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        cid = self.current_chat
-        print(f"\n{Fore.CYAN}CHAT INFO{Style.RESET_ALL}")
-        print(f"  Name: {self.chats.get(cid, {}).get('name', 'N/A')}")
-        print(f"  ID: {cid}")
+    async def admin(self, arg: str, label: str, calls: list):
+        cid = self.need_chat()
+        if cid is None:
+            return
+        if cid > 0:
+            return self.toast("Open a group first", True)
+        if not arg:
+            return self.toast(f"Usage: /{label.lower()} @user", True)
+        uid = await self.resolve_user(arg)
+        if not uid:
+            return self.toast("User not found", True)
         try:
-            chat = await self.bot.get_chat(cid)
-            print(f"  Type: {chat.type}")
-            if chat.username: print(f"  Username: @{chat.username}")
-            if chat.description: print(f"  Description: {chat.description[:100]}")
-            if hasattr(chat, 'member_count') and chat.member_count: print(f"  Members: {chat.member_count}")
-        except: pass
-        print(f"  Stored: {len(self.messages.get(cid, []))} msgs")
-        input(f"{Style.DIM}Press Enter...{Style.RESET_ALL}")
+            for method, extra in calls:
+                await self.api(method, chat_id=cid, user_id=uid, **extra)
+            self.toast(f"{label} {uid}")
+        except Exception as ex:
+            self.err(ex)
 
-    async def find_messages(self, query):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a chat{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        if not query: print(f"\n{Fore.YELLOW}[!] :find text{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        res = [m for m in self.messages.get(self.current_chat, []) if query.lower() in m.get('text', '').lower()]
-        self.clear_screen()
-        print(f"{Fore.CYAN}SEARCH: \"{query}\" ({len(res)}){Style.RESET_ALL}\n")
-        if res:
-            for m in res[-20:]:
-                a = "\u2192" if m.get('type') == 'out' else "\u2190"
-                print(f"  [{m['time']}] {a} {m['from'][:15]}: {m['text'][:60]}")
-        else: print(f"  {Style.DIM}No results{Style.RESET_ALL}")
-        input(f"{Style.DIM}Press Enter...{Style.RESET_ALL}")
+    async def cmd_ban(self, a): await self.admin(a, "Ban", [("banChatMember", {})])
+    async def cmd_unban(self, a): await self.admin(a, "Unban", [("unbanChatMember", {"only_if_banned": True})])
+    async def cmd_kick(self, a): await self.admin(a, "Kick", [("banChatMember", {}), ("unbanChatMember", {})])
+    async def cmd_mute(self, a): await self.admin(a, "Mute", [("restrictChatMember", {"permissions": {"can_send_messages": False}})])
+    async def cmd_unmute(self, a): await self.admin(a, "Unmute", [("restrictChatMember", {"permissions": ALL_PERMS})])
 
-    async def clear_history(self):
-        if not self.current_chat: print(f"\n{Fore.RED}{self.emoji('cross')} Open a chat{Style.RESET_ALL}"); await asyncio.sleep(1); return
-        if input(f"{Fore.RED}Clear history? (y/n):{Style.RESET_ALL} ").strip().lower() == 'y':
-            self.messages[self.current_chat] = []
-            p = Path(HISTORY_DIR) / f"chat_{self.current_chat}.json"
-            if p.exists(): p.unlink()
-            print(f"{Fore.GREEN}{self.emoji('check')} Cleared{Style.RESET_ALL}")
-        await asyncio.sleep(1)
+    async def cmd_back(self, arg):
+        self.cur = 1 if False else self.cur
+        self.action_esc() if not self.reply_to else self.clear_reply()
 
-    async def direct_message(self):
-        self.clear_screen()
-        print(f"{Fore.CYAN}DIRECT MESSAGE{Style.RESET_ALL}\n")
-        target = input(f"To (@user or ID): ").strip()
-        if not target: return
-        text = input(f"Message: ").strip()
-        if not text: return
+    async def cmd_quit(self, arg):
+        await self.action_quit()
+
+    async def cmd_emoji(self, arg):
+        self.use_emoji = not self.use_emoji
+        self.save_session()
+        self.toast(f"Emoji {'ON' if self.use_emoji else 'OFF'}")
+
+    async def cmd_logout(self, arg):
+        async def go():
+            self.remember, self.token = False, None
+            self.save_session()
+            await self.action_quit()
+        self.ask("Forget token and quit?", go)
+
+    async def check_update(self):
         try:
-            cid = int(target.lstrip("@")) if target.lstrip("@").isdigit() else f"@{target.lstrip('@')}"
-            await self.bot.send_message(chat_id=cid, text=text)
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Sent!{Style.RESET_ALL}")
-        except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1.5)
-
-    async def run(self):
-        if not await self.login(): return
-        asyncio.create_task(self.fetch_updates())
-        asyncio.create_task(self.background_update_check())
-        while self.running:
-            self.render()
-            inp = sys.stdin.readline().strip()
-            if inp in ("/exit", ":q", ":wq"): self.running = False; break
-            elif inp in ("/back", ":b"): self.current_chat = None
-            elif inp in ("/help", ":help", ":h"): await self.show_help()
-            elif inp in ("/set", "/settings", ":set"):
-                await self.settings_menu()
-                if not self.running: break
-            elif inp.startswith(":r "):
-                t = inp[3:].strip()
-                if t: await self.reply_last(t)
-            elif inp.startswith(":fwd "):
-                t = inp[5:].strip()
-                if t: await self.forward_last(t)
-            elif inp == ":del": await self.delete_last()
-            elif inp == ":emoji":
-                self.use_emoji = not self.use_emoji; self.save_session()
-                print(f"\n{Fore.GREEN}Emoji {'ON' if self.use_emoji else 'OFF'}{Style.RESET_ALL}")
-                await asyncio.sleep(1)
-            elif inp == ":update":
-                await self.perform_update()
-            elif inp.startswith(":mes ") or inp.startswith("/msg "):
-                p = ":mes " if inp.startswith(":mes ") else "/msg "
-                r = inp[len(p):].strip()
-                if r:
-                    parts = r.split(" ", 1)
-                    if len(parts) > 1: await self.direct_send(parts[0].strip(), parts[1].strip())
-            elif inp == "/msg": await self.direct_message()
-            elif inp.startswith(":block ") or inp.startswith("/block "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.block_user(t)
-            elif inp.startswith(":unblock ") or inp.startswith("/unblock "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.unblock_user(t)
-            elif inp in (":blocklist", "/blocklist", ":bl"): await self.show_blocklist()
-            elif inp.startswith(":ban ") or inp.startswith("/ban "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.ban_user(t)
-            elif inp.startswith(":unban ") or inp.startswith("/unban "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.unban_user(t)
-            elif inp.startswith(":kick ") or inp.startswith("/kick "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.kick_user(t)
-            elif inp.startswith(":mute ") or inp.startswith("/mute "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.mute_user(t)
-            elif inp.startswith(":unmute ") or inp.startswith("/unmute "):
-                t = inp.split(" ", 1)[1].strip()
-                if t: await self.unmute_user(t)
-            elif inp in (":info", "/info"): await self.show_chat_info()
-            elif inp.startswith(":find ") or inp.startswith("/find "):
-                q = inp.split(" ", 1)[1].strip()
-                await self.find_messages(q)
-            elif inp in (":clear", "/clear"): await self.clear_history()
-            elif inp.startswith(":s ") and self.current_chat:
-                v = inp[3:].strip()
-                if v: await self.send_sticker(self.current_chat, v)
-            elif inp.startswith(":p ") and self.current_chat:
-                r = inp[3:].strip()
-                if r:
-                    parts = r.split(" ", 1)
-                    await self.send_photo(self.current_chat, parts[0], parts[1] if len(parts) > 1 else "")
-            elif inp.startswith(":d ") and self.current_chat:
-                r = inp[3:].strip()
-                if r:
-                    parts = r.split(" ", 1)
-                    await self.send_document(self.current_chat, parts[0], parts[1] if len(parts) > 1 else "")
-            elif inp.startswith(":v ") and self.current_chat:
-                r = inp[3:].strip()
-                if r:
-                    parts = r.split(" ", 1)
-                    await self.send_video(self.current_chat, parts[0], parts[1] if len(parts) > 1 else "")
-            elif inp.startswith(":a ") and self.current_chat:
-                r = inp[3:].strip()
-                if r:
-                    parts = r.split(" ", 1)
-                    await self.send_audio(self.current_chat, parts[0], parts[1] if len(parts) > 1 else "")
-            elif inp.startswith(":voice ") and self.current_chat:
-                p = inp[7:].strip()
-                if p: await self.send_voice(self.current_chat, p)
-            elif inp.startswith(":send ") and self.current_chat:
-                r = inp[6:].strip()
-                if r:
-                    parts = r.split(" ", 1)
-                    await self.send_media(self.current_chat, parts[0], parts[1] if len(parts) > 1 else "")
-            elif inp.isdigit() and self.current_chat is None:
-                clist = sorted(self.chats.items(), key=lambda x: x[1]["name"])
-                idx = int(inp) - 1
-                if 0 <= idx < len(clist): self.current_chat = clist[idx][0]
-            elif self.current_chat and inp:
-                await self.send_message(self.current_chat, inp)
-            await asyncio.sleep(0.05)
-        for cid in self.messages: self.save_chat_history(cid)
-        if self.bot: await self.bot.shutdown()
-        self.clear_screen()
-        print(f"{Fore.GREEN}Goodbye from PyBotGram!{Style.RESET_ALL}")
+            r = await self.api.http.get(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                        headers={"User-Agent": "PyBotGram"}, timeout=10)
+            d = r.json()
+            tag = d.get("tag_name", "").lstrip("v")
+            if tag and vt(tag) > vt(VERSION):
+                return tag, d.get("zipball_url")
+        except Exception:
+            pass
+        return None, None
 
     async def background_update_check(self):
         await asyncio.sleep(3)
         ver, _ = await self.check_update()
         if ver:
-            self.update_available = True
-            self.update_version = ver
+            self.update_ver = ver
+            self.set_status()
+            self.toast(f"Update v{ver} available - run /update")
 
-    async def login(self):
-        self.clear_screen()
-        cols = os.get_terminal_size().columns
-        logo = [
-            "██████╗ ██╗   ██╗██████╗  ██████╗ ████████╗ ██████╗ ██████╗  █████╗ ███╗   ███╗",
-            "██╔══██╗╚██╗ ██╔╝██╔══██╗██╔═══██╗╚══██╔══╝██╔════╝ ██╔══██╗██╔══██╗████╗ ████║",
-            "██████╔╝ ╚████╔╝ ██████╔╝██║   ██║   ██║   ██║  ███╗██████╔╝███████║██╔████╔██║",
-            "██╔═══╝   ╚██╔╝  ██╔══██╗██║   ██║   ██║   ██║   ██║██╔══██╗██╔══██║██║╚██╔╝██║",
-            "██║        ██║   ██████╔╝╚██████╔╝   ██║   ╚██████╔╝██║  ██║██║  ██║██║ ╚═╝ ██║",
-            "╚═╝        ╚═╝   ╚═════╝  ╚═════╝    ╚═╝    ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝",
-        ]
-        lw, pad = 62, (cols - 62) // 2
-        print(f"\n{Fore.CYAN}{' ' * pad}{'═' * lw}{Style.RESET_ALL}\n")
-        for line in logo: print(f"{Fore.CYAN}{' ' * pad}{line}{Style.RESET_ALL}")
-        print(f"\n{Fore.CYAN}{' ' * pad}{'═' * lw}{Style.RESET_ALL}\n")
-        print(f"{' ' * ((cols - 30) // 2)}{Style.BRIGHT}Telegram Bot Client{Style.RESET_ALL}")
-        print(f"{' ' * ((cols - 30) // 2)}{Style.DIM}v{VERSION}{Style.RESET_ALL}\n")
-        if self.token and self.remember:
-            print(f"{' ' * ((cols - 40) // 2)}{Fore.GREEN}{self.emoji('dot')} Saved session{Style.RESET_ALL}")
-            print(f"{' ' * ((cols - 40) // 2)}{Style.DIM}{self.token[:24]}...{Style.RESET_ALL}\n")
-            print(f"{' ' * ((cols - 40) // 2)}{Fore.CYAN}[1]{Style.RESET_ALL} Restore")
-            print(f"{' ' * ((cols - 40) // 2)}{Fore.CYAN}[2]{Style.RESET_ALL} New\n")
-            if input(f"{' ' * ((cols - 40) // 2)}{Style.BRIGHT}>{Style.RESET_ALL} ").strip() == "1":
-                try:
-                    self.bot = Bot(self.token); await self.bot.initialize()
-                    self.me = await self.bot.get_me(); return True
-                except Exception as e:
-                    print(f"{' ' * ((cols - 40) // 2)}{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-                    await asyncio.sleep(1); self.clear_screen()
-        print(f"\n{' ' * ((cols - 50) // 2)}{Fore.YELLOW}{'═'*15}  Sign In  {'═'*15}{Style.RESET_ALL}\n")
-        token = input(f"{' ' * ((cols - 50) // 2)}{Style.BRIGHT}Bot Token:{Style.RESET_ALL} ").strip()
+    async def cmd_update(self, arg):
+        ver, url = await self.check_update()
+        if not url:
+            return self.toast("You are up to date")
+        self.toast(f"Downloading v{ver}\u2026")
         try:
-            self.bot = Bot(token); await self.bot.initialize()
-            self.me = await self.bot.get_me(); self.token = token
-            print(f"\n{' ' * ((cols - 50) // 2)}{Fore.GREEN}{self.emoji('dot')} Signed in as {Style.BRIGHT}{self.me.first_name}{Style.RESET_ALL}")
-            print(f"{' ' * ((cols - 50) // 2)}{Style.DIM}@{self.me.username or 'no username'}{Style.RESET_ALL}\n")
-            self.remember = input(f"{' ' * ((cols - 50) // 2)}{Fore.CYAN}Remember? (y/n):{Style.RESET_ALL} ").strip().lower() in ('y', 'yes')
-            self.save_session(); await asyncio.sleep(1); return True
-        except Exception as e:
-            print(f"\n{' ' * ((cols - 50) // 2)}{Fore.RED}{self.emoji('cross')} Error: {e}{Style.RESET_ALL}")
-            await asyncio.sleep(2); return False
+            r = await self.api.http.get(url, headers={"User-Agent": "PyBotGram"}, timeout=60)
+            z = zipfile.ZipFile(io.BytesIO(r.content))
+            done = False
+            for name in z.namelist():
+                fn = Path(name).name
+                if fn in ("main.py", "README.md", "requirements.txt") and name.count("/") == 1:
+                    dst = Path(fn)
+                    if dst.exists():
+                        shutil.copy2(dst, f"{dst}.bak")
+                    dst.write_bytes(z.read(name))
+                    done = done or fn == "main.py"
+        except Exception as ex:
+            return self.err(ex)
+        if done:
+            self.restart = True
+            await self.action_quit()
+        else:
+            self.toast("main.py not found in release", True)
 
-    async def direct_send(self, target, text):
-        try:
-            clean = target.lstrip("@")
-            if clean.isdigit():
-                cid, cname = int(clean), f"ID{clean}"
-                msg = await self.bot.send_message(chat_id=cid, text=text)
-            else:
-                cname = f"@{clean}"
-                msg = await self.bot.send_message(chat_id=cname, text=text)
-                cid = msg.chat.id
-            self.chats[cid] = {"name": cname, "last": text, "time": datetime.now().strftime("%H:%M")}
-            self.record_outgoing(cid, text, msg.message_id)
-            self.chats[cid]["name"] = cname; self.current_chat = cid
-            print(f"\n{Fore.GREEN}{self.emoji('check')} Sent to {cname}{Style.RESET_ALL}")
-        except Exception as e: print(f"\n{Fore.RED}{self.emoji('cross')} {e}{Style.RESET_ALL}")
-        await asyncio.sleep(1)
 
-async def main():
-    bot = PyBotGram()
-    await bot.run()
+def main():
+    app = PyBotGram()
+    app.run()
+    if app.restart:
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
 
 if __name__ == "__main__":
-    try: asyncio.run(main())
-    except KeyboardInterrupt: print(f"\n{Fore.YELLOW}Interrupted{Style.RESET_ALL}")
-    except Exception as e: print(f"\n{Fore.RED}Error: {e}{Style.RESET_ALL}")
+    main()
